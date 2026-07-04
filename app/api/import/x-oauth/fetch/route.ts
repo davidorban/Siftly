@@ -1,22 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server'
 import prisma from '@/lib/db'
+import { getXOAuthContext, TWEET_FIELDS, TWEET_EXPANSIONS, MEDIA_FIELDS, USER_FIELDS } from '@/lib/x-oauth-token'
+import { XV2Tweet, XV2User, tweetFullTextV2, quoteSuffix, captureSelfThread, withinRecentSearchWindow } from '@/lib/x-v2'
 
 interface XMedia {
   media_key: string
   type: string
   url?: string
   preview_image_url?: string
+  alt_text?: string
   variants?: Array<{ content_type?: string; bit_rate?: number; url: string }>
-}
-
-interface XUser { id: string; username: string; name: string }
-
-interface XTweet {
-  id: string
-  text: string
-  author_id?: string
-  created_at?: string
-  attachments?: { media_keys?: string[] }
 }
 
 function bestVideoUrl(variants: NonNullable<XMedia['variants']>): string | null {
@@ -25,7 +18,7 @@ function bestVideoUrl(variants: NonNullable<XMedia['variants']>): string | null 
     .sort((a, b) => (b.bit_rate ?? 0) - (a.bit_rate ?? 0))[0]?.url ?? null
 }
 
-function extractMedia(tweet: XTweet, mediaMap: Map<string, XMedia>) {
+function extractMedia(tweet: XV2Tweet, mediaMap: Map<string, XMedia>) {
   return (tweet.attachments?.media_keys ?? [])
     .map((key) => {
       const m = mediaMap.get(key)
@@ -43,42 +36,16 @@ function extractMedia(tweet: XTweet, mediaMap: Map<string, XMedia>) {
     .filter(Boolean) as { type: string; url: string; thumbnailUrl: string }[]
 }
 
-async function tryRefreshToken(
-  refreshToken: string,
-  clientId: string,
-  clientSecret?: string,
-): Promise<string | null> {
-  const body = new URLSearchParams({
-    grant_type: 'refresh_token',
-    refresh_token: refreshToken,
-    client_id: clientId,
-  })
-  const authHeader = clientSecret
-    ? 'Basic ' + Buffer.from(`${clientId}:${clientSecret}`).toString('base64')
-    : undefined
-  const res = await fetch('https://api.twitter.com/2/oauth2/token', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      ...(authHeader ? { Authorization: authHeader } : {}),
-    },
-    body,
-  })
-  if (!res.ok) return null
-  const data = await res.json()
-  if (!data.access_token) return null
-
-  const expiresAt = data.expires_in
-    ? String(Date.now() + data.expires_in * 1000)
-    : String(Date.now() + 7200 * 1000)
-
-  await Promise.all([
-    prisma.setting.upsert({ where: { key: 'x_oauth_access_token' }, update: { value: data.access_token }, create: { key: 'x_oauth_access_token', value: data.access_token } }),
-    prisma.setting.upsert({ where: { key: 'x_oauth_token_expires_at' }, update: { value: expiresAt }, create: { key: 'x_oauth_token_expires_at', value: expiresAt } }),
-    data.refresh_token && prisma.setting.upsert({ where: { key: 'x_oauth_refresh_token' }, update: { value: data.refresh_token }, create: { key: 'x_oauth_refresh_token', value: data.refresh_token } }),
-  ].filter(Boolean))
-
-  return data.access_token
+/** rawJson payload: the tweet plus the response includes it depends on. */
+function buildRawJson(tweet: XV2Tweet, mediaMap: Map<string, XMedia>, includedTweets: Map<string, XV2Tweet>): string {
+  const media = (tweet.attachments?.media_keys ?? [])
+    .map((k) => mediaMap.get(k))
+    .filter(Boolean)
+  const quoted = (tweet.referenced_tweets ?? [])
+    .map((r) => includedTweets.get(r.id))
+    .filter(Boolean)
+  const includes = { ...(media.length ? { media } : {}), ...(quoted.length ? { quoted } : {}) }
+  return JSON.stringify(Object.keys(includes).length ? { ...tweet, _includes: includes } : tweet)
 }
 
 export async function POST(request: NextRequest): Promise<NextResponse> {
@@ -89,47 +56,22 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   } catch { /* use default */ }
 
   try {
-    const [accessTokenS, refreshTokenS, userIdS, clientIdS, clientSecretS, expiresAtS] = await Promise.all([
-      prisma.setting.findUnique({ where: { key: 'x_oauth_access_token' } }),
-      prisma.setting.findUnique({ where: { key: 'x_oauth_refresh_token' } }),
-      prisma.setting.findUnique({ where: { key: 'x_oauth_user_id' } }),
-      prisma.setting.findUnique({ where: { key: 'x_oauth_client_id' } }),
-      prisma.setting.findUnique({ where: { key: 'x_oauth_client_secret' } }),
-      prisma.setting.findUnique({ where: { key: 'x_oauth_token_expires_at' } }),
-    ])
-
-    if (!accessTokenS?.value || !userIdS?.value) {
-      return NextResponse.json({ error: 'Not connected to X. Please authenticate first.' }, { status: 401 })
+    const ctx = await getXOAuthContext()
+    if ('error' in ctx) {
+      return NextResponse.json({ error: ctx.error }, { status: 401 })
     }
+    const { accessToken, userId } = ctx
 
-    let accessToken = accessTokenS.value
-    const userId = userIdS.value
-
-    // Auto-refresh if expired
-    if (expiresAtS?.value && Date.now() > parseInt(expiresAtS.value)) {
-      if (refreshTokenS?.value && clientIdS?.value) {
-        const newToken = await tryRefreshToken(refreshTokenS.value, clientIdS.value, clientSecretS?.value)
-        if (newToken) {
-          accessToken = newToken
-        } else {
-          return NextResponse.json(
-            { error: 'Token expired and refresh failed. Please reconnect your X account.' },
-            { status: 401 },
-          )
-        }
-      }
-    }
-
-    let imported = 0, skipped = 0, total = 0
+    let imported = 0, skipped = 0, total = 0, threads = 0
     let nextToken: string | undefined
 
     for (let page = 0; page < maxPages; page++) {
       const params = new URLSearchParams({
         max_results: '100',
-        expansions: 'author_id,attachments.media_keys',
-        'tweet.fields': 'created_at,text,attachments,entities',
-        'user.fields': 'username,name',
-        'media.fields': 'url,type,variants,preview_image_url',
+        expansions: TWEET_EXPANSIONS,
+        'tweet.fields': TWEET_FIELDS,
+        'user.fields': USER_FIELDS,
+        'media.fields': MEDIA_FIELDS,
         ...(nextToken ? { pagination_token: nextToken } : {}),
       })
 
@@ -149,24 +91,27 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       if (!data.data?.length) break
       total += data.data.length
 
-      const userMap = new Map<string, XUser>((data.includes?.users ?? []).map((u: XUser) => [u.id, u]))
+      const userMap = new Map<string, XV2User>((data.includes?.users ?? []).map((u: XV2User) => [u.id, u]))
       const mediaMap = new Map<string, XMedia>((data.includes?.media ?? []).map((m: XMedia) => [m.media_key, m]))
+      const includedTweets = new Map<string, XV2Tweet>((data.includes?.tweets ?? []).map((t: XV2Tweet) => [t.id, t]))
 
-      for (const tweet of data.data as XTweet[]) {
+      for (const tweet of data.data as XV2Tweet[]) {
         const exists = await prisma.bookmark.findUnique({ where: { tweetId: tweet.id }, select: { id: true } })
         if (exists) { skipped++; continue }
 
         const author = tweet.author_id ? userMap.get(tweet.author_id) : undefined
         const media = extractMedia(tweet, mediaMap)
+        const text = tweetFullTextV2(tweet) + quoteSuffix(tweet, includedTweets, userMap)
 
         const created = await prisma.bookmark.create({
           data: {
             tweetId: tweet.id,
-            text: tweet.text,
+            text,
             authorHandle: author?.username ?? 'unknown',
             authorName: author?.name ?? 'Unknown',
             tweetCreatedAt: tweet.created_at ? new Date(tweet.created_at) : null,
-            rawJson: JSON.stringify(tweet),
+            conversationId: tweet.conversation_id ?? null,
+            rawJson: buildRawJson(tweet, mediaMap, includedTweets),
             source: 'bookmark',
           },
         })
@@ -181,6 +126,21 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
             })),
           })
         }
+
+        // Best-effort self-thread capture (recent search only reaches ~7 days back)
+        if (tweet.conversation_id && author?.username && withinRecentSearchWindow(tweet.created_at)) {
+          try {
+            const thread = await captureSelfThread(accessToken, tweet.conversation_id, author.username)
+            if (thread && thread.length > 0) {
+              await prisma.bookmark.update({
+                where: { id: created.id },
+                data: { threadJson: JSON.stringify(thread) },
+              })
+              threads++
+            }
+          } catch { /* thread capture must never fail the import */ }
+        }
+
         imported++
       }
 
@@ -188,7 +148,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       if (!nextToken) break
     }
 
-    return NextResponse.json({ imported, skipped, total })
+    return NextResponse.json({ imported, skipped, total, threads })
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : 'Fetch failed' },
